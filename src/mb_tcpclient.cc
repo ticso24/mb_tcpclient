@@ -38,26 +38,36 @@ using namespace bwct;
 int main(int argc, char *argv[]);
 void usage(void);
 
+// d0 is the low word, d1 the high word of an IEEE754 single
 float
 reg_to_f(uint16_t d0, uint16_t d1) {
-	union {
-		float f;
-		uint16_t i[2];
-	} t;
-	t.i[0] = d0;
-	t.i[1] = d1;
-	return t.f;
+	uint32_t i = (uint32_t)d1 << 16 | d0;
+	float f;
+	static_assert(sizeof(f) == sizeof(i), "float must be 32 bit");
+	memcpy(&f, &i, sizeof(f));
+	return f;
 }
 
 void
 f_to_reg(float data, uint16_t *d0, uint16_t *d1) {
-	union {
-		float f;
-		uint16_t i[2];
-	} t;
-	t.f = data;
-	*d0 = t.i[0];
-	*d1 = t.i[1];
+	uint32_t i;
+	memcpy(&i, &data, sizeof(i));
+	*d0 = i & 0xffff;
+	*d1 = i >> 16;
+}
+
+// parse a number and check its range, exits on error
+static long
+parse_num(const char* arg, long min, long max, const char* what)
+{
+	char* end;
+	errno = 0;
+	long ret = strtol(arg, &end, 10);
+	if (errno != 0 || end == arg || *end != '\0' || ret < min || ret > max) {
+		fprintf(stderr, "Error: invalid %s '%s' (allowed %ld..%ld)\n", what, arg, min, max);
+		exit(1);
+	}
+	return ret;
 }
 
 int
@@ -83,7 +93,14 @@ main(int argc, char *argv[]) {
 	bool ignore_sequence = false;
 
 	int ch;
-	while ((ch = getopt(argc, argv, "i")) != -1) {
+	// options are only allowed before ip/port, glibc's getopt would
+	// otherwise also take "-m" and negative values from the command list
+#ifdef __GLIBC__
+	const char* optstring = "+i";
+#else
+	const char* optstring = "i";
+#endif
+	while ((ch = getopt(argc, argv, optstring)) != -1) {
 		switch (ch) {
 		case 'i':
 			ignore_sequence = true;
@@ -133,7 +150,7 @@ main(int argc, char *argv[]) {
 			}
 		}
 
-		address = atol(argv[0]);
+		address = parse_num(argv[0], 0, 255, "slave address");
 		cmd = argv[1];
 		argc -= 2;
 		argv += 2;
@@ -142,8 +159,8 @@ main(int argc, char *argv[]) {
 			if (cmd == "read_inputs")  {
 				if (argc < 2)
 					usage();
-				number = atol(argv[0]);
-				count = atol(argv[1]);
+				number = parse_num(argv[0], 0, 65535, "number");
+				count = parse_num(argv[1], 1, 65535, "count");
 				auto vals = mb.read_discrete_inputs(address, number, count);
 				printf("%i@[%s]:%s inputs %i=",
 				    address, host.c_str(), port.c_str(), number);
@@ -159,7 +176,7 @@ main(int argc, char *argv[]) {
 			} else if (cmd == "read_input")  {
 				if (argc < 1)
 					usage();
-				number = atol(argv[0]);
+				number = parse_num(argv[0], 0, 65535, "number");
 				auto res = mb.read_discrete_input(address, number);
 				printf("%i@[%s]:%s input %i=%i\n",
 				    address, host.c_str(), port.c_str(), number, res ? 1 : 0);
@@ -168,8 +185,8 @@ main(int argc, char *argv[]) {
 			} else if (cmd == "read_coils")  {
 				if (argc < 2)
 					usage();
-				number = atol(argv[0]);
-				count = atol(argv[1]);
+				number = parse_num(argv[0], 0, 65535, "number");
+				count = parse_num(argv[1], 1, 65535, "count");
 				auto vals = mb.read_coils(address, number, count);
 				printf("%i@[%s]:%s coils %i=",
 				    address, host.c_str(), port.c_str(), number);
@@ -185,7 +202,7 @@ main(int argc, char *argv[]) {
 			} else if (cmd == "read_coil")  {
 				if (argc < 1)
 					usage();
-				number = atol(argv[0]);
+				number = parse_num(argv[0], 0, 65535, "number");
 				auto res = mb.read_coil(address, number);
 				printf("%i@[%s]:%s coil %i=%i\n",
 				    address, host.c_str(), port.c_str(), number, res ? 1 : 0);
@@ -194,7 +211,7 @@ main(int argc, char *argv[]) {
 			} else if (cmd == "write_coils")  {
 				if (argc < 2)
 					usage();
-				number = atol(argv[0]);
+				number = parse_num(argv[0], 0, 65535, "number");
 				SArray<bool> vals;
 				String input = argv[1];
 				auto inputs = input.split(":");
@@ -207,16 +224,19 @@ main(int argc, char *argv[]) {
 			} else if (cmd == "write_coil")  {
 				if (argc < 2)
 					usage();
-				number = atol(argv[0]);
-				val = atol(argv[1]);
+				number = parse_num(argv[0], 0, 65535, "number");
+				val = parse_num(argv[1], 0, 1, "coil value");
 				mb.write_coil(address, number, val);
 				argc -= 2;
 				argv += 2;
 			} else if (cmd == "read_input_registers")  {
 				if (argc < 2)
 					usage();
-				number = atol(argv[0]);
-				count = atol(argv[1]);
+				number = parse_num(argv[0], 0, 65535, "number");
+				count = parse_num(argv[1], 1, 65535, "count");
+				if ((mode == M_LFLOAT || mode == M_HFLOAT) && (count % 2) != 0) {
+					throw Error("float mode needs an even register count");
+				}
 				auto vals = mb.read_input_registers(address, number, count);
 				printf("%i@[%s]:%s inputs %i=",
 				    address, host.c_str(), port.c_str(), number);
@@ -229,7 +249,7 @@ main(int argc, char *argv[]) {
 							printf("%i", (int16_t)vals[i]);
 							break;
 						case M_LFLOAT:
-							if (i <= (vals.max + 1)) {
+							if (i + 1 <= vals.max) {
 								float x;
 								x = reg_to_f(vals[i], vals[i + 1]);
 								printf("%f", x);
@@ -237,7 +257,7 @@ main(int argc, char *argv[]) {
 							}
 							break;
 						case M_HFLOAT:
-							if (i <= (vals.max + 1)) {
+							if (i + 1 <= vals.max) {
 								float x;
 								x = reg_to_f(vals[i + 1], vals[i]);
 								printf("%f", x);
@@ -255,10 +275,13 @@ main(int argc, char *argv[]) {
 			} else if (cmd == "read_input_register")  {
 				if (argc < 1)
 					usage();
-				number = atol(argv[0]);
+				number = parse_num(argv[0], 0, 65535, "number");
+				if (mode == M_LFLOAT || mode == M_HFLOAT) {
+					throw Error("float mode needs two registers, use read_input_registers");
+				}
+				auto res = mb.read_input_register(address, number);
 				printf("%i@[%s]:%s input %i=",
 				    address, host.c_str(), port.c_str(), number);
-				auto res = mb.read_input_register(address, number);
 				switch(mode) {
 					case M_UINT16:
 						printf("%i", (uint16_t)res);
@@ -276,8 +299,11 @@ main(int argc, char *argv[]) {
 			} else if (cmd == "read_holding_registers")  {
 				if (argc < 2)
 					usage();
-				number = atol(argv[0]);
-				count = atol(argv[1]);
+				number = parse_num(argv[0], 0, 65535, "number");
+				count = parse_num(argv[1], 1, 65535, "count");
+				if ((mode == M_LFLOAT || mode == M_HFLOAT) && (count % 2) != 0) {
+					throw Error("float mode needs an even register count");
+				}
 				auto vals = mb.read_holding_registers(address, number, count);
 				printf("%i@[%s]:%s registers %i=",
 				    address, host.c_str(), port.c_str(), number);
@@ -290,7 +316,7 @@ main(int argc, char *argv[]) {
 							printf("%i", (int16_t)vals[i]);
 							break;
 						case M_LFLOAT:
-							if (i <= (vals.max + 1)) {
+							if (i + 1 <= vals.max) {
 								float x;
 								x = reg_to_f(vals[i], vals[i + 1]);
 								printf("%f", x);
@@ -298,7 +324,7 @@ main(int argc, char *argv[]) {
 							}
 							break;
 						case M_HFLOAT:
-							if (i <= (vals.max + 1)) {
+							if (i + 1 <= vals.max) {
 								float x;
 								x = reg_to_f(vals[i + 1], vals[i]);
 								printf("%f", x);
@@ -316,10 +342,13 @@ main(int argc, char *argv[]) {
 			} else if (cmd == "read_holding_register")  {
 				if (argc < 1)
 					usage();
-				number = atol(argv[0]);
-				printf("%i@[%s]:%s input %i=",
-				    address, host.c_str(), port.c_str(), number);
+				number = parse_num(argv[0], 0, 65535, "number");
+				if (mode == M_LFLOAT || mode == M_HFLOAT) {
+					throw Error("float mode needs two registers, use read_holding_registers");
+				}
 				auto res = mb.read_holding_register(address, number);
+				printf("%i@[%s]:%s register %i=",
+				    address, host.c_str(), port.c_str(), number);
 				switch(mode) {
 					case M_UINT16:
 						printf("%i", (uint16_t)res);
@@ -337,18 +366,18 @@ main(int argc, char *argv[]) {
 			} else if (cmd == "write_register")  {
 				if (argc < 2)
 					usage();
-				number = atol(argv[0]);
+				number = parse_num(argv[0], 0, 65535, "number");
 				val = 0;
 				switch(mode) {
 					case M_UINT16:
-						val = (uint16_t)atol(argv[1]);
+						val = (uint16_t)parse_num(argv[1], 0, 65535, "value");
 						break;
 					case M_INT16:
-						val = (int16_t)atol(argv[1]);
+						val = (int16_t)parse_num(argv[1], -32768, 32767, "value");
 						break;
 					case M_LFLOAT:
 					case M_HFLOAT:
-						break;
+						throw Error("float mode needs two registers, use write_registers");
 				}
 				mb.write_register(address, number, val);
 				argc -= 2;
@@ -356,7 +385,7 @@ main(int argc, char *argv[]) {
 			} else if (cmd == "write_registers")  {
 				if (argc < 2)
 					usage();
-				number = atol(argv[0]);
+				number = parse_num(argv[0], 0, 65535, "number");
 				SArray<uint16_t> vals;
 				String input = argv[1];
 				auto inputs = input.split(":");
@@ -394,15 +423,16 @@ main(int argc, char *argv[]) {
 			} else if (cmd == "identification")  {
 				if (argc < 1)
 					usage();
-				String res = mb.identification(address, atol(argv[0]));
+				int strnum = parse_num(argv[0], 0, 255, "string number");
+				String res = mb.identification(address, strnum);
 				printf("%i@[%s]:%s String %i=%s\n",
-				    address, host.c_str(), port.c_str(), (int)atol(argv[0]), res.c_str());
+				    address, host.c_str(), port.c_str(), strnum, res.c_str());
 				argc -= 1;
 				argv += 1;
 			} else if (cmd == "bwct_set_address")  {
 				if (argc < 2)
 					usage();
-				mb.bwct_set_address(address, atol(argv[0]), String(argv[1]));
+				mb.bwct_set_address(address, parse_num(argv[0], 0, 255, "new address"), String(argv[1]));
 				argc -= 2;
 				argv += 2;
 			} else if (cmd == "bwct_read_magcard")  {
@@ -415,6 +445,8 @@ main(int argc, char *argv[]) {
 				mb.bwct_fw_update(address, argv[0]);
 				argc -= 1;
 				argv += 1;
+			} else if (cmd == "nothing")  {
+				// no operation
 			} else
 				usage();
 		} catch (std::exception& e) {
