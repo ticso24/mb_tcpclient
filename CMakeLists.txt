@@ -13,7 +13,7 @@ include(GNUInstallDirs)
 # minimum library versions, bwctmb::bwctmb brings bwct::bwct and all
 # its dependencies
 find_package(bwct 0.23 REQUIRED)
-find_package(bwctmb 0.22 REQUIRED)
+find_package(bwctmb 0.23 REQUIRED)
 
 add_executable(${PROJECT_NAME})
 

@@ -66,6 +66,32 @@ parse_num(const char* arg, long min, long max, const char* what)
 	return ret;
 }
 
+// Read Device Identification: devices following the Modbus specification use
+// MEI type 0x0e, older BWCT devices 0x0d, both answer a type they do not know
+// with a Modbus exception, so the standard variant is tried first
+static String
+identification(Modbus& mb, uint8_t address, uint8_t num)
+{
+	String firstmsg;
+	try {
+		return mb.identification(address, num);
+	} catch (Modbus::Error& e) {
+		if (e.get_errno() == 0) {
+			// no exception response (timeout, broken answer): no retry
+			throw;
+		}
+		firstmsg = e.what();
+	}
+	try {
+		return mb.identification_legacy(address, num);
+	} catch (Modbus::Error& e) {
+		if (e.get_errno() == 0) {
+			throw;
+		}
+		throw Error(S + firstmsg + ", legacy variant: " + e.what());
+	}
+}
+
 int
 main(int argc, char *argv[]) {
 	uint8_t address;
@@ -420,7 +446,7 @@ main(int argc, char *argv[]) {
 				if (argc < 1)
 					usage();
 				int strnum = parse_num(argv[0], 0, 255, "string number");
-				String res = mb.identification(address, strnum);
+				String res = identification(mb, address, strnum);
 				printf("%i@[%s]:%s String %i=%s\n",
 				    address, host.c_str(), port.c_str(), strnum, res.c_str());
 				argc -= 1;
@@ -469,7 +495,7 @@ usage(void) {
 	printf(" read_holding_registers registernumber count\n");
 	printf(" write_registers registernumber value1:value2[:value3[...]]\n");
 	printf(" write_register registernumber value\n");
-	printf(" identification stringnumber\n");
+	printf(" identification stringnumber (MEI type 0x0e, falls back to 0x0d of older BWCT devices)\n");
 	printf("  string 0 vendor\n");
 	printf("  string 1 product\n");
 	printf("  string 2 version\n");
