@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.31)
 
 project("mb_tcpclient"
-	VERSION 0.11
+	VERSION 0.12
 	LANGUAGES CXX
 )
 

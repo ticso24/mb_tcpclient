@@ -34,6 +34,44 @@ using namespace bwct;
 int main(int argc, char *argv[]);
 void usage(void);
 
+enum Mode {
+	M_UINT16,
+	M_INT16,
+	M_LFLOAT,
+	M_HFLOAT
+};
+
+static const char*
+mode_name(Mode mode)
+{
+	switch (mode) {
+	case M_UINT16:
+		return "uint16";
+	case M_INT16:
+		return "int16";
+	case M_LFLOAT:
+		return "lfloat";
+	case M_HFLOAT:
+		return "hfloat";
+	}
+	return "";
+}
+
+// wrong command line: usage in text mode, an error entry in JSON mode
+class UsageError : public Error {
+public:
+	UsageError(const String& nmsg) : Error(nmsg) {
+	}
+};
+
+// an error with the Modbus exception code of the device
+class CodeError : public Error {
+public:
+	uint8_t code;
+	CodeError(const String& nmsg, uint8_t ncode) : Error(nmsg), code(ncode) {
+	}
+};
+
 // d0 is the low word, d1 the high word of an IEEE754 single
 float
 reg_to_f(uint16_t d0, uint16_t d1) {
@@ -52,7 +90,7 @@ f_to_reg(float data, uint16_t *d0, uint16_t *d1) {
 	*d1 = i >> 16;
 }
 
-// parse a number and check its range, exits on error
+// parse a number and check its range
 static long
 parse_num(const char* arg, long min, long max, const char* what)
 {
@@ -60,10 +98,113 @@ parse_num(const char* arg, long min, long max, const char* what)
 	errno = 0;
 	long ret = strtol(arg, &end, 10);
 	if (errno != 0 || end == arg || *end != '\0' || ret < min || ret > max) {
-		fprintf(stderr, "Error: invalid %s '%s' (allowed %ld..%ld)\n", what, arg, min, max);
-		exit(1);
+		throw Error(S + "invalid " + what + " '" + arg + "' (allowed " + (int64_t)min + ".." + (int64_t)max + ")");
 	}
 	return ret;
+}
+
+// a float as JSON number with the shortest representation that reads back
+// the same float, NaN and Inf have no JSON representation and become null
+static JSON
+json_float(float f)
+{
+	JSON ret;
+	if (!std::isfinite(f)) {
+		ret.set_null();
+		return ret;
+	}
+	char buf[32];
+	for (int prec = 6; prec <= 9; prec++) {
+		snprintf(buf, sizeof(buf), "%.*G", prec, (double)f);
+		if (strtof(buf, NULL) == f) {
+			break;
+		}
+	}
+	ret.set_number(String(buf));
+	return ret;
+}
+
+static JSON
+json_int(int64_t val)
+{
+	JSON ret;
+	ret = val;
+	return ret;
+}
+
+static JSON
+json_bool(bool val)
+{
+	JSON ret;
+	ret = val;
+	return ret;
+}
+
+// bits as text (1:0:1) and JSON array of booleans
+static void
+bit_values(const SArray<bool>& vals, String& text, JSON& json)
+{
+	Array<JSON> jvals;
+	for (auto it = vals.begin(); it != vals.end(); ++it) {
+		if (it != vals.begin()) {
+			text += ":";
+		}
+		text += *it ? "1" : "0";
+		jvals.push_back(json_bool(*it));
+	}
+	json = std::move(jvals);
+}
+
+// registers as text (value1:value2) and JSON array, converted by mode
+static void
+register_values(const SArray<uint16_t>& vals, Mode mode, String& text, JSON& json)
+{
+	Array<JSON> jvals;
+	char buf[64];
+	for (auto it = vals.begin(); it != vals.end(); ++it) {
+		if (it != vals.begin()) {
+			text += ":";
+		}
+		switch (mode) {
+		case M_UINT16:
+			text += (int64_t)*it;
+			jvals.push_back(json_int(*it));
+			break;
+		case M_INT16:
+			text += (int64_t)(int16_t)*it;
+			jvals.push_back(json_int((int16_t)*it));
+			break;
+		case M_LFLOAT:
+		case M_HFLOAT:
+			{
+				// a float uses two registers, the count is checked to be even
+				auto next = std::next(it);
+				if (next == vals.end()) {
+					break;
+				}
+				float x = (mode == M_LFLOAT) ? reg_to_f(*it, *next) : reg_to_f(*next, *it);
+				snprintf(buf, sizeof(buf), "%f", x);
+				text += buf;
+				jvals.push_back(json_float(x));
+				it = next;
+			}
+			break;
+		}
+	}
+	json = std::move(jvals);
+}
+
+// single register as text and JSON, float modes are rejected before
+static void
+register_value(uint16_t val, Mode mode, String& text, JSON& json)
+{
+	if (mode == M_INT16) {
+		text += (int64_t)(int16_t)val;
+		json = json_int((int16_t)val);
+	} else {
+		text += (int64_t)val;
+		json = json_int(val);
+	}
 }
 
 // Read Device Identification: devices following the Modbus specification use
@@ -88,7 +229,7 @@ identification(Modbus& mb, uint8_t address, uint8_t num)
 		if (e.get_errno() == 0) {
 			throw;
 		}
-		throw Error(S + firstmsg + ", legacy variant: " + e.what());
+		throw CodeError(S + firstmsg + ", legacy variant: " + e.what(), e.get_errno());
 	}
 }
 
@@ -98,34 +239,30 @@ main(int argc, char *argv[]) {
 	uint16_t number;
 	uint16_t val;
 	uint16_t count;
-	int i;
 	String host;
 	String port;
 	String cmd;
 
-	enum {
-		M_UINT16,
-		M_INT16,
-		M_LFLOAT,
-		M_HFLOAT
-	} mode;
-
-	mode = M_UINT16;
+	Mode mode = M_UINT16;
 
 	bool ignore_sequence = false;
+	bool json_output = false;
 
 	int ch;
 	// options are only allowed before ip/port, glibc's getopt would
 	// otherwise also take "-m" and negative values from the command list
 #ifdef __GLIBC__
-	const char* optstring = "+i";
+	const char* optstring = "+ij";
 #else
-	const char* optstring = "i";
+	const char* optstring = "ij";
 #endif
 	while ((ch = getopt(argc, argv, optstring)) != -1) {
 		switch (ch) {
 		case 'i':
 			ignore_sequence = true;
+			break;
+		case 'j':
+			json_output = true;
 			break;
 		case '?':
 			default:
@@ -144,258 +281,174 @@ main(int argc, char *argv[]) {
 	argc -= 3;
 	argv += 3;
 
+	// JSON mode: one entry per command with the request and the result
+	// or the error, printed as array at the end
+	JSON json_cmds;
+	json_cmds = Array<JSON>();
+	int64_t json_n = 0;
+	int ret = 0;
+
 	while (argc > 0) {
-
-		if (argc < 2) {
-			usage();
-		}
-
-		{
-			String x;
-			x = argv[0];
-			if (x == "-m") {
-				x = argv[1];
-				if (x == "uint16") {
-					mode = M_UINT16;
-				} else if (x == "int16") {
-					mode = M_INT16;
-				} else if (x == "lfloat") {
-					mode = M_LFLOAT;
-				} else if (x == "hfloat") {
-					mode = M_HFLOAT;
-				} else {
-					usage();
-				}
-				argc -= 2;
-				argv += 2;
-				continue;
-			}
-		}
-
-		address = parse_num(argv[0], 0, 255, "slave address");
-		cmd = argv[1];
-		argc -= 2;
-		argv += 2;
+		JSON req;
+		req = AArray<JSON>();
+		req["host"] = host;
+		req["port"] = port;
+		JSON result;
+		bool has_result = false;
+		String text;
 
 		try {
-			if (cmd == "read_inputs")  {
-				if (argc < 2)
-					usage();
+			if (argc < 2) {
+				req["arguments"] = String(argv[0]);
+				throw UsageError(S + "incomplete command '" + argv[0] + "'");
+			}
+
+			{
+				String x;
+				x = argv[0];
+				if (x == "-m") {
+					x = argv[1];
+					if (x == "uint16") {
+						mode = M_UINT16;
+					} else if (x == "int16") {
+						mode = M_INT16;
+					} else if (x == "lfloat") {
+						mode = M_LFLOAT;
+					} else if (x == "hfloat") {
+						mode = M_HFLOAT;
+					} else {
+						req["option"] = "-m";
+						req["value"] = x;
+						throw UsageError(S + "unknown mode '" + x + "'");
+					}
+					argc -= 2;
+					argv += 2;
+					continue;
+				}
+			}
+
+			req["address"] = String(argv[0]);
+			req["command"] = String(argv[1]);
+			address = parse_num(argv[0], 0, 255, "slave address");
+			req["address"] = json_int(address);
+			cmd = argv[1];
+			argc -= 2;
+			argv += 2;
+
+			// the arguments of a command, before they are checked
+			auto need = [&](int n) {
+				if (argc < n) {
+					throw UsageError(S + cmd + ": missing arguments");
+				}
+			};
+
+			if (cmd == "read_inputs" || cmd == "read_coils")  {
+				need(2);
 				number = parse_num(argv[0], 0, 65535, "number");
 				count = parse_num(argv[1], 1, 65535, "count");
-				auto vals = mb.read_discrete_inputs(address, number, count);
-				printf("%i@[%s]:%s inputs %i=",
-				    address, host.c_str(), port.c_str(), number);
-				for (i = 0; i <= vals.max; i++) {
-					printf("%i", vals[i] ? 1 : 0);
-					if (i != vals.max) {
-						printf(":");
-					}
+				req["number"] = json_int(number);
+				req["count"] = json_int(count);
+				bool inputs = (cmd == "read_inputs");
+				auto vals = inputs ? mb.read_discrete_inputs(address, number, count) : mb.read_coils(address, number, count);
+				bit_values(vals, text, result);
+				has_result = true;
+				if (!json_output) {
+					printf("%i@[%s]:%s %s %i=%s\n",
+					    address, host.c_str(), port.c_str(), inputs ? "inputs" : "coils", number, text.c_str());
 				}
-				printf("\n");
 				argc -= 2;
 				argv += 2;
-			} else if (cmd == "read_input")  {
-				if (argc < 1)
-					usage();
+			} else if (cmd == "read_input" || cmd == "read_coil")  {
+				need(1);
 				number = parse_num(argv[0], 0, 65535, "number");
-				auto res = mb.read_discrete_input(address, number);
-				printf("%i@[%s]:%s input %i=%i\n",
-				    address, host.c_str(), port.c_str(), number, res ? 1 : 0);
-				argc -= 1;
-				argv += 1;
-			} else if (cmd == "read_coils")  {
-				if (argc < 2)
-					usage();
-				number = parse_num(argv[0], 0, 65535, "number");
-				count = parse_num(argv[1], 1, 65535, "count");
-				auto vals = mb.read_coils(address, number, count);
-				printf("%i@[%s]:%s coils %i=",
-				    address, host.c_str(), port.c_str(), number);
-				for (i = 0; i <= vals.max; i++) {
-					printf("%i", vals[i] ? 1 : 0);
-					if (i != vals.max) {
-						printf(":");
-					}
+				req["number"] = json_int(number);
+				bool input = (cmd == "read_input");
+				auto res = input ? mb.read_discrete_input(address, number) : mb.read_coil(address, number);
+				result = json_bool(res);
+				has_result = true;
+				if (!json_output) {
+					printf("%i@[%s]:%s %s %i=%i\n",
+					    address, host.c_str(), port.c_str(), input ? "input" : "coil", number, res ? 1 : 0);
 				}
-				printf("\n");
-				argc -= 2;
-				argv += 2;
-			} else if (cmd == "read_coil")  {
-				if (argc < 1)
-					usage();
-				number = parse_num(argv[0], 0, 65535, "number");
-				auto res = mb.read_coil(address, number);
-				printf("%i@[%s]:%s coil %i=%i\n",
-				    address, host.c_str(), port.c_str(), number, res ? 1 : 0);
 				argc -= 1;
 				argv += 1;
 			} else if (cmd == "write_coils")  {
-				if (argc < 2)
-					usage();
+				need(2);
 				number = parse_num(argv[0], 0, 65535, "number");
+				req["number"] = json_int(number);
 				SArray<bool> vals;
 				String input = argv[1];
-				auto inputs = input.split(":");
-				for (int64_t i = 0; i <= inputs.max; i++) {
-					vals[i] = inputs[i].getll();
+				Array<JSON> jvals;
+				for (const auto& in : input.split(":")) {
+					bool v = in.getll() != 0;
+					vals.push_back(v);
+					jvals.push_back(json_bool(v));
 				}
+				req["values"] = std::move(jvals);
 				mb.write_coils(address, number, vals);
 				argc -= 2;
 				argv += 2;
 			} else if (cmd == "write_coil")  {
-				if (argc < 2)
-					usage();
+				need(2);
 				number = parse_num(argv[0], 0, 65535, "number");
 				val = parse_num(argv[1], 0, 1, "coil value");
+				req["number"] = json_int(number);
+				req["value"] = json_bool(val);
 				mb.write_coil(address, number, val);
 				argc -= 2;
 				argv += 2;
-			} else if (cmd == "read_input_registers")  {
-				if (argc < 2)
-					usage();
+			} else if (cmd == "read_input_registers" || cmd == "read_holding_registers")  {
+				need(2);
 				number = parse_num(argv[0], 0, 65535, "number");
 				count = parse_num(argv[1], 1, 65535, "count");
+				req["number"] = json_int(number);
+				req["count"] = json_int(count);
+				req["mode"] = mode_name(mode);
 				if ((mode == M_LFLOAT || mode == M_HFLOAT) && (count % 2) != 0) {
 					throw Error("float mode needs an even register count");
 				}
-				auto vals = mb.read_input_registers(address, number, count);
-				printf("%i@[%s]:%s inputs %i=",
-				    address, host.c_str(), port.c_str(), number);
-				for (i = 0; i <= vals.max; i++) {
-					switch(mode) {
-						case M_UINT16:
-							printf("%i", (uint16_t)vals[i]);
-							break;
-						case M_INT16:
-							printf("%i", (int16_t)vals[i]);
-							break;
-						case M_LFLOAT:
-							if (i + 1 <= vals.max) {
-								float x;
-								x = reg_to_f(vals[i], vals[i + 1]);
-								printf("%f", x);
-								i++;
-							}
-							break;
-						case M_HFLOAT:
-							if (i + 1 <= vals.max) {
-								float x;
-								x = reg_to_f(vals[i + 1], vals[i]);
-								printf("%f", x);
-								i++;
-							}
-							break;
-					}
-					if (i != vals.max) {
-						printf(":");
-					}
+				bool inputs = (cmd == "read_input_registers");
+				auto vals = inputs ? mb.read_input_registers(address, number, count) : mb.read_holding_registers(address, number, count);
+				register_values(vals, mode, text, result);
+				has_result = true;
+				if (!json_output) {
+					printf("%i@[%s]:%s %s %i=%s\n",
+					    address, host.c_str(), port.c_str(), inputs ? "inputs" : "registers", number, text.c_str());
 				}
-				printf("\n");
 				argc -= 2;
 				argv += 2;
-			} else if (cmd == "read_input_register")  {
-				if (argc < 1)
-					usage();
+			} else if (cmd == "read_input_register" || cmd == "read_holding_register")  {
+				need(1);
 				number = parse_num(argv[0], 0, 65535, "number");
+				req["number"] = json_int(number);
+				req["mode"] = mode_name(mode);
+				bool input = (cmd == "read_input_register");
 				if (mode == M_LFLOAT || mode == M_HFLOAT) {
-					throw Error("float mode needs two registers, use read_input_registers");
+					throw Error(S + "float mode needs two registers, use " + (input ? "read_input_registers" : "read_holding_registers"));
 				}
-				auto res = mb.read_input_register(address, number);
-				printf("%i@[%s]:%s input %i=",
-				    address, host.c_str(), port.c_str(), number);
-				switch(mode) {
-					case M_UINT16:
-						printf("%i", (uint16_t)res);
-						break;
-					case M_INT16:
-						printf("%i", (int16_t)res);
-						break;
-					case M_LFLOAT:
-					case M_HFLOAT:
-						break;
+				auto res = input ? mb.read_input_register(address, number) : mb.read_holding_register(address, number);
+				register_value(res, mode, text, result);
+				has_result = true;
+				if (!json_output) {
+					printf("%i@[%s]:%s %s %i=%s\n",
+					    address, host.c_str(), port.c_str(), input ? "input" : "register", number, text.c_str());
 				}
-				printf("\n");
-				argc -= 1;
-				argv += 1;
-			} else if (cmd == "read_holding_registers")  {
-				if (argc < 2)
-					usage();
-				number = parse_num(argv[0], 0, 65535, "number");
-				count = parse_num(argv[1], 1, 65535, "count");
-				if ((mode == M_LFLOAT || mode == M_HFLOAT) && (count % 2) != 0) {
-					throw Error("float mode needs an even register count");
-				}
-				auto vals = mb.read_holding_registers(address, number, count);
-				printf("%i@[%s]:%s registers %i=",
-				    address, host.c_str(), port.c_str(), number);
-				for (i = 0; i <= vals.max; i++) {
-					switch(mode) {
-						case M_UINT16:
-							printf("%i", vals[i]);
-							break;
-						case M_INT16:
-							printf("%i", (int16_t)vals[i]);
-							break;
-						case M_LFLOAT:
-							if (i + 1 <= vals.max) {
-								float x;
-								x = reg_to_f(vals[i], vals[i + 1]);
-								printf("%f", x);
-								i++;
-							}
-							break;
-						case M_HFLOAT:
-							if (i + 1 <= vals.max) {
-								float x;
-								x = reg_to_f(vals[i + 1], vals[i]);
-								printf("%f", x);
-								i++;
-							}
-							break;
-					}
-					if (i != vals.max) {
-						printf(":");
-					}
-				}
-				printf("\n");
-				argc -= 2;
-				argv += 2;
-			} else if (cmd == "read_holding_register")  {
-				if (argc < 1)
-					usage();
-				number = parse_num(argv[0], 0, 65535, "number");
-				if (mode == M_LFLOAT || mode == M_HFLOAT) {
-					throw Error("float mode needs two registers, use read_holding_registers");
-				}
-				auto res = mb.read_holding_register(address, number);
-				printf("%i@[%s]:%s register %i=",
-				    address, host.c_str(), port.c_str(), number);
-				switch(mode) {
-					case M_UINT16:
-						printf("%i", (uint16_t)res);
-						break;
-					case M_INT16:
-						printf("%i", (int16_t)res);
-						break;
-					case M_LFLOAT:
-					case M_HFLOAT:
-						break;
-				}
-				printf("\n");
 				argc -= 1;
 				argv += 1;
 			} else if (cmd == "write_register")  {
-				if (argc < 2)
-					usage();
+				need(2);
 				number = parse_num(argv[0], 0, 65535, "number");
+				req["number"] = json_int(number);
+				req["mode"] = mode_name(mode);
 				val = 0;
 				switch(mode) {
 					case M_UINT16:
 						val = (uint16_t)parse_num(argv[1], 0, 65535, "value");
+						req["value"] = json_int(val);
 						break;
 					case M_INT16:
 						val = (int16_t)parse_num(argv[1], -32768, 32767, "value");
+						req["value"] = json_int((int16_t)val);
 						break;
 					case M_LFLOAT:
 					case M_HFLOAT:
@@ -405,84 +458,150 @@ main(int argc, char *argv[]) {
 				argc -= 2;
 				argv += 2;
 			} else if (cmd == "write_registers")  {
-				if (argc < 2)
-					usage();
+				need(2);
 				number = parse_num(argv[0], 0, 65535, "number");
+				req["number"] = json_int(number);
+				req["mode"] = mode_name(mode);
 				SArray<uint16_t> vals;
 				String input = argv[1];
-				auto inputs = input.split(":");
-				for (int64_t i = 0; i <= inputs.max; i++) {
+				Array<JSON> jvals;
+				for (const auto& in : input.split(":")) {
 					switch(mode) {
 						case M_UINT16:
-							vals[vals.max + 1] = (uint16_t)inputs[i].getll();
-							break;
-						case M_INT16:
-							vals[vals.max + 1] = (int16_t)inputs[i].getll();
-							break;
-						case M_LFLOAT:
 							{
-								float x = inputs[i].getd();
-								uint16_t v[2];
-								f_to_reg(x, &v[0], &v[1]);
-								vals[vals.max + 1] = v[0];
-								vals[vals.max + 1] = v[1];
+								uint16_t v = (uint16_t)in.getll();
+								vals.push_back(v);
+								jvals.push_back(json_int(v));
 							}
 							break;
+						case M_INT16:
+							{
+								int16_t v = (int16_t)in.getll();
+								vals.push_back((uint16_t)v);
+								jvals.push_back(json_int(v));
+							}
+							break;
+						case M_LFLOAT:
 						case M_HFLOAT:
 							{
-								float x = inputs[i].getd();
+								float x = in.getd();
 								uint16_t v[2];
 								f_to_reg(x, &v[0], &v[1]);
-								vals[vals.max + 1] = v[1];
-								vals[vals.max + 1] = v[0];
+								if (mode == M_LFLOAT) {
+									vals.push_back(v[0]);
+									vals.push_back(v[1]);
+								} else {
+									vals.push_back(v[1]);
+									vals.push_back(v[0]);
+								}
+								jvals.push_back(json_float(x));
 							}
 							break;
 					}
 				}
+				req["values"] = std::move(jvals);
 				mb.write_registers(address, number, vals);
 				argc -= 2;
 				argv += 2;
 			} else if (cmd == "identification")  {
-				if (argc < 1)
-					usage();
+				need(1);
 				int strnum = parse_num(argv[0], 0, 255, "string number");
+				req["string"] = json_int(strnum);
 				String res = identification(mb, address, strnum);
-				printf("%i@[%s]:%s String %i=%s\n",
-				    address, host.c_str(), port.c_str(), strnum, res.c_str());
+				result = res;
+				has_result = true;
+				if (!json_output) {
+					printf("%i@[%s]:%s String %i=%s\n",
+					    address, host.c_str(), port.c_str(), strnum, res.c_str());
+				}
 				argc -= 1;
 				argv += 1;
 			} else if (cmd == "bwct_set_address")  {
-				if (argc < 2)
-					usage();
-				mb.bwct_set_address(address, parse_num(argv[0], 0, 255, "new address"), String(argv[1]));
+				need(2);
+				int newaddress = parse_num(argv[0], 0, 255, "new address");
+				req["new_address"] = json_int(newaddress);
+				req["serial"] = String(argv[1]);
+				mb.bwct_set_address(address, newaddress, String(argv[1]));
 				argc -= 2;
 				argv += 2;
 			} else if (cmd == "bwct_read_magcard")  {
 				String res = mb.bwct_read_magcard(address);
-				printf("%i@[%s]:%s Cardreader (%s)\n",
-				    address, host.c_str(), port.c_str(), res.c_str());
+				result = res;
+				has_result = true;
+				if (!json_output) {
+					printf("%i@[%s]:%s Cardreader (%s)\n",
+					    address, host.c_str(), port.c_str(), res.c_str());
+				}
 			} else if (cmd == "bwct_fw_update")  {
-				if (argc < 1)
-					usage();
+				need(1);
+				req["file"] = String(argv[0]);
 				mb.bwct_fw_update(address, argv[0]);
 				argc -= 1;
 				argv += 1;
 			} else if (cmd == "nothing")  {
 				// no operation
-			} else
-				usage();
+			} else {
+				throw UsageError(S + "unknown command '" + cmd + "'");
+			}
+
+			if (json_output) {
+				JSON entry;
+				entry = AArray<JSON>();
+				entry["request"] = req;
+				entry["status"] = "ok";
+				if (has_result) {
+					entry["result"] = result;
+				}
+				json_cmds[json_n++] = entry;
+			}
 		} catch (std::exception& e) {
-			fprintf(stderr, "Error: %s\n", e.what());
-			exit(1);
+			if (!json_output) {
+				if (dynamic_cast<UsageError*>(&e) != NULL) {
+					usage();
+				}
+				fprintf(stderr, "Error: %s\n", e.what());
+				exit(1);
+			}
+			// Modbus exception code of the device, 0 for other errors
+			// (connection, timeout, invalid answer or arguments)
+			int64_t code = 0;
+			if (auto* mbe = dynamic_cast<Modbus::Error*>(&e)) {
+				code = mbe->get_errno();
+			} else if (auto* ce = dynamic_cast<CodeError*>(&e)) {
+				code = ce->code;
+			}
+			JSON error;
+			error = AArray<JSON>();
+			error["message"] = String(e.what());
+			error["code"] = code;
+			JSON entry;
+			entry = AArray<JSON>();
+			entry["request"] = req;
+			entry["status"] = "error";
+			entry["error"] = error;
+			json_cmds[json_n++] = entry;
+			// like the text mode the following commands are not executed
+			ret = 1;
+			break;
 		}
 	}
-	return 0;
+
+	if (json_output) {
+		printf("%s", json_cmds.generate(true).c_str());
+	}
+	return ret;
 }
 
 void
 usage(void) {
 
-	printf("usage: mb_tcpclient [-i] ip port [-m mode] slaveaddress cmd [cmddata] \n");
+	printf("usage: mb_tcpclient [-i] [-j] ip port [-m mode] slaveaddress cmd [cmddata] \n");
+	printf(" -i ignore the sequence number of answers\n");
+	printf(" -j output as JSON: an array with one entry per command, each with\n");
+	printf("    the request, \"status\" ok or error and the \"result\" (read commands)\n");
+	printf("    or the \"error\" with \"message\" and \"code\" (Modbus exception code,\n");
+	printf("    0 for other errors), processing stops at the first error\n");
+	printf(" modes: uint16 (default), int16, lfloat, hfloat\n");
 	printf(" read_input inputnumber\n");
 	printf(" read_inputs inputnumber count\n");
 	printf(" read_coil coilnumber\n");
@@ -508,4 +627,3 @@ usage(void) {
 	printf(" nothing\n");
 	exit(1);
 }
-
