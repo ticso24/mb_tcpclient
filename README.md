@@ -67,6 +67,41 @@ mb_tcpclient -j 192.168.1.10 502 1 read_holding_registers 0 2 1 write_coil 3 1
 As in the text output, processing stops at the first error, the exit code
 is 1 then.
 
+## Device commands
+
+With the device files of libbwctmb (see its `devices/README.md`) a device can
+be identified, read completely and written with JSON:
+
+```sh
+mb_tcpclient 192.168.1.10 502 3 device_identify
+mb_tcpclient 192.168.1.10 502 3 device_read
+echo '{"output": [true, null, false]}' | mb_tcpclient 192.168.1.10 502 3 device_write 3 device_read
+```
+
+  * `device_identify`: vendor, product, version and the device file
+  * `device_read`: vendor, product, version and all values of the device
+    file, as one JSON object
+  * `device_write`: writes the JSON object read from stdin. As stdin can be
+    read only once, it may appear only once per call. Unknown or read-only
+    names are an error, nothing is written then.
+
+With `-j` the results are part of the JSON output as usual.
+
+The identification and other fixed data (groups with `"poll": "once"`) are
+read only once and saved per device in
+`$XDG_CACHE_HOME/bwctmb/<host>_<port>_<address>.json` (default
+`~/.cache/bwctmb`), so later calls don't read them again.
+
+  * `-c dir`: other directory for the saved data
+  * `-n`: don't load or save data
+  * `-r`: identify the devices again, e.g. after a device was exchanged; the
+    saved data is replaced
+  * `-f dir`: device file directory, can be repeated, replaces the default
+    `/usr/local/share/bwctmb/devices` and `/usr/local/etc/bwctmb/devices`
+  * `-D json`: device config, as in mb_mqttbridge, e.g.
+    `'{"device_file": "/home/me/io88-test.json"}'`, or vendor, product and
+    version for devices without identification
+
 ## Source Code
 
 The source code is available under

@@ -29,6 +29,8 @@
  */
 
 #include <bwctmb/bwctmb.h>
+#include <bwctmb/mbdevice.h>
+#include <cstring>
 using namespace bwct;
 
 int main(int argc, char *argv[]);
@@ -61,14 +63,6 @@ mode_name(Mode mode)
 class UsageError : public Error {
 public:
 	UsageError(const String& nmsg) : Error(nmsg) {
-	}
-};
-
-// an error with the Modbus exception code of the device
-class CodeError : public Error {
-public:
-	uint8_t code;
-	CodeError(const String& nmsg, uint8_t ncode) : Error(nmsg), code(ncode) {
 	}
 };
 
@@ -207,30 +201,20 @@ register_value(uint16_t val, Mode mode, String& text, JSON& json)
 	}
 }
 
-// Read Device Identification: devices following the Modbus specification use
-// MEI type 0x0e, older BWCT devices 0x0d, both answer a type they do not know
-// with a Modbus exception, so the standard variant is tried first
+// all of stdin, it can only be read once
 static String
-identification(Modbus& mb, uint8_t address, uint8_t num)
+read_stdin()
 {
-	String firstmsg;
-	try {
-		return mb.identification(address, num);
-	} catch (Modbus::Error& e) {
-		if (e.get_errno() == 0) {
-			// no exception response (timeout, broken answer): no retry
-			throw;
-		}
-		firstmsg = e.what();
+	std::string content;
+	char buf[4096];
+	size_t n;
+	while ((n = fread(buf, 1, sizeof(buf), stdin)) > 0) {
+		content.append(buf, n);
 	}
-	try {
-		return mb.identification_legacy(address, num);
-	} catch (Modbus::Error& e) {
-		if (e.get_errno() == 0) {
-			throw;
-		}
-		throw CodeError(S + firstmsg + ", legacy variant: " + e.what(), e.get_errno());
+	if (ferror(stdin)) {
+		throw Error(S + "reading stdin: " + strerror(errno));
 	}
+	return String(content.c_str());
 }
 
 int
@@ -247,26 +231,63 @@ main(int argc, char *argv[]) {
 
 	bool ignore_sequence = false;
 	bool json_output = false;
+	// device commands
+	String cache_dir = DeviceCache::default_dir();
+	bool use_cache = true;
+	bool refresh = false;
+	std::vector<String> device_dirs;
+	JSON dev_cfg;
+	dev_cfg = AArray<JSON>();
 
 	int ch;
 	// options are only allowed before ip/port, glibc's getopt would
 	// otherwise also take "-m" and negative values from the command list
 #ifdef __GLIBC__
-	const char* optstring = "+ij";
+	const char* optstring = "+c:D:f:ijnr";
 #else
-	const char* optstring = "ij";
+	const char* optstring = "c:D:f:ijnr";
 #endif
 	while ((ch = getopt(argc, argv, optstring)) != -1) {
 		switch (ch) {
+		case 'c':
+			cache_dir = optarg;
+			break;
+		case 'D':
+			try {
+				if (!dev_cfg.parse(String(optarg)) || !dev_cfg.is_object()) {
+					throw Error("JSON object expected");
+				}
+			} catch (std::exception& e) {
+				fprintf(stderr, "Error: -D: %s\n", e.what());
+				exit(1);
+			}
+			break;
+		case 'f':
+			device_dirs.push_back(optarg);
+			break;
 		case 'i':
 			ignore_sequence = true;
 			break;
 		case 'j':
 			json_output = true;
 			break;
+		case 'n':
+			use_cache = false;
+			break;
+		case 'r':
+			refresh = true;
+			break;
 		case '?':
 			default:
 			usage();
+		}
+	}
+	if (!device_dirs.empty()) {
+		try {
+			devicefiles_load_dirs(device_dirs);
+		} catch (std::exception& e) {
+			fprintf(stderr, "Error: %s\n", e.what());
+			exit(1);
 		}
 	}
 	argc -= optind - 1;
@@ -280,6 +301,33 @@ main(int argc, char *argv[]) {
 	mb.set_ignore_sequence(ignore_sequence);
 	argc -= 3;
 	argv += 3;
+
+	// stdin can only be read once, check it before anything is executed
+	int stdin_cmds = 0;
+	for (int i = 0; i < argc; i++) {
+		if (strcmp(argv[i], "device_write") == 0) {
+			stdin_cmds++;
+		}
+	}
+	if (stdin_cmds > 1) {
+		fprintf(stderr, "Error: device_write can only be used once, it reads stdin\n");
+		exit(1);
+	}
+
+	// devices of the device commands, with the saved data of earlier runs
+	DeviceCache cache(use_cache ? cache_dir : String());
+	std::map<uint8_t, std::unique_ptr<ModbusDevice>> devices;
+	auto device = [&](uint8_t addr) -> ModbusDevice& {
+		auto& dev = devices[addr];
+		if (dev == nullptr) {
+			dev.reset(new ModbusDevice(addr, dev_cfg, S + (int)addr + "@[" + host + "]:" + port));
+			if (!refresh) {
+				cache.load(host, port, *dev);
+			}
+		}
+		dev->identify(mb);
+		return *dev;
+	};
 
 	// JSON mode: one entry per command with the request and the result
 	// or the error, printed as array at the end
@@ -507,7 +555,8 @@ main(int argc, char *argv[]) {
 				need(1);
 				int strnum = parse_num(argv[0], 0, 255, "string number");
 				req["string"] = json_int(strnum);
-				String res = identification(mb, address, strnum);
+				bool legacy = false;
+				String res = mb.identification_auto(address, strnum, legacy);
 				result = res;
 				has_result = true;
 				if (!json_output) {
@@ -538,6 +587,65 @@ main(int argc, char *argv[]) {
 				mb.bwct_fw_update(address, argv[0]);
 				argc -= 1;
 				argv += 1;
+			} else if (cmd == "device_identify")  {
+				ModbusDevice& dev = device(address);
+				result = AArray<JSON>();
+				result["vendor"] = dev.vendor;
+				result["product"] = dev.product;
+				result["version"] = dev.version;
+				if (dev.desc != nullptr) {
+					result["device_file"] = dev.desc->filename;
+				} else {
+					result["device_file"].set_null();
+				}
+				has_result = true;
+				if (!json_output) {
+					printf("%i@[%s]:%s vendor=%s product=%s version=%s device_file=%s\n",
+					    address, host.c_str(), port.c_str(), dev.vendor.c_str(), dev.product.c_str(),
+					    dev.version.c_str(), dev.desc != nullptr ? dev.desc->filename.c_str() : "-");
+				}
+			} else if (cmd == "device_read")  {
+				ModbusDevice& dev = device(address);
+				if (dev.desc == nullptr) {
+					throw Error(S + "no device file for " + dev.vendor + " " + dev.product);
+				}
+				result = AArray<JSON>();
+				result["vendor"] = dev.vendor;
+				result["product"] = dev.product;
+				result["version"] = dev.version;
+				dev.poll(mb, result);
+				has_result = true;
+				if (!json_output) {
+					printf("%i@[%s]:%s device=%s", address, host.c_str(), port.c_str(), result.generate(true).c_str());
+				}
+			} else if (cmd == "device_write")  {
+				JSON values;
+				String input = read_stdin();
+				try {
+					if (!values.parse(input)) {
+						throw Error("no data");
+					}
+				} catch (std::exception& e) {
+					throw Error(S + "device_write: invalid JSON on stdin: " + e.what());
+				}
+				req["values"] = values;
+				ModbusDevice& dev = device(address);
+				if (dev.desc == nullptr) {
+					throw Error(S + "no device file for " + dev.vendor + " " + dev.product);
+				}
+				// nothing is written if a name is wrong
+				std::vector<String> bad = dev.unwritable(values);
+				if (!bad.empty()) {
+					String names;
+					for (const auto& n : bad) {
+						if (!names.empty()) {
+							names += ", ";
+						}
+						names += n;
+					}
+					throw Error(S + "device_write: unknown or not writable: " + names);
+				}
+				dev.command(mb, values);
 			} else if (cmd == "nothing")  {
 				// no operation
 			} else {
@@ -560,15 +668,15 @@ main(int argc, char *argv[]) {
 					usage();
 				}
 				fprintf(stderr, "Error: %s\n", e.what());
-				exit(1);
+				// the following commands are not executed
+				ret = 1;
+				break;
 			}
 			// Modbus exception code of the device, 0 for other errors
 			// (connection, timeout, invalid answer or arguments)
 			int64_t code = 0;
 			if (auto* mbe = dynamic_cast<Modbus::Error*>(&e)) {
 				code = mbe->get_errno();
-			} else if (auto* ce = dynamic_cast<CodeError*>(&e)) {
-				code = ce->code;
 			}
 			JSON error;
 			error = AArray<JSON>();
@@ -586,6 +694,16 @@ main(int argc, char *argv[]) {
 		}
 	}
 
+	// what was learned about the devices, also after an error
+	for (const auto& [addr, dev] : devices) {
+		(void)addr;
+		try {
+			cache.save(host, port, *dev);
+		} catch (std::exception& e) {
+			fprintf(stderr, "Warning: %s\n", e.what());
+		}
+	}
+
 	if (json_output) {
 		printf("%s", json_cmds.generate(true).c_str());
 	}
@@ -595,12 +713,19 @@ main(int argc, char *argv[]) {
 void
 usage(void) {
 
-	printf("usage: mb_tcpclient [-i] [-j] ip port [-m mode] slaveaddress cmd [cmddata] \n");
+	printf("usage: mb_tcpclient [-ijnr] [-c cachedir] [-D devconfig] [-f devicedir] ip port [-m mode] slaveaddress cmd [cmddata] \n");
 	printf(" -i ignore the sequence number of answers\n");
 	printf(" -j output as JSON: an array with one entry per command, each with\n");
 	printf("    the request, \"status\" ok or error and the \"result\" (read commands)\n");
 	printf("    or the \"error\" with \"message\" and \"code\" (Modbus exception code,\n");
 	printf("    0 for other errors), processing stops at the first error\n");
+	printf(" -c directory for the saved device data of the device commands\n");
+	printf("    (default $XDG_CACHE_HOME/bwctmb or ~/.cache/bwctmb)\n");
+	printf(" -n don't use saved device data\n");
+	printf(" -r identify the devices again, replaces the saved data\n");
+	printf(" -D device config as JSON object for the device commands, e.g.\n");
+	printf("    '{\"device_file\": \"my.json\"}' or '{\"DS18B20\": [{\"register\": 5}]}'\n");
+	printf(" -f directory with device files, can be repeated, replaces the defaults\n");
 	printf(" modes: uint16 (default), int16, lfloat, hfloat\n");
 	printf(" read_input inputnumber\n");
 	printf(" read_inputs inputnumber count\n");
@@ -624,6 +749,9 @@ usage(void) {
 	printf(" bwct_set_address newaddress serial\n");
 	printf(" bwct_read_magcard\n");
 	printf(" bwct_fw_update firmwarefile\n");
+	printf(" device_identify (vendor, product, version and device file)\n");
+	printf(" device_read (identifies the device and reads all values of its device file)\n");
+	printf(" device_write (writes the JSON object read from stdin, only once per call)\n");
 	printf(" nothing\n");
 	exit(1);
 }
