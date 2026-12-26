@@ -201,6 +201,19 @@ register_value(uint16_t val, Mode mode, String& text, JSON& json)
 	}
 }
 
+static JSON
+json_mbdfu(const Modbus::MbdfuStatus& st)
+{
+	JSON ret;
+	ret = AArray<JSON>();
+	ret["version"] = st.version;
+	ret["confirmed"] = json_bool(st.confirmed);
+	ret["state"] = st.state_text();
+	ret["error"] = st.error_text();
+	ret["slotsize"] = json_int(st.slotsize);
+	return ret;
+}
+
 // all of stdin, it can only be read once
 static String
 read_stdin()
@@ -327,6 +340,11 @@ main(int argc, char *argv[]) {
 		}
 		dev->identify(mb);
 		return *dev;
+	};
+	// after a firmware update the device has to be identified again
+	auto forget_device = [&](uint8_t addr) {
+		devices.erase(addr);
+		cache.remove(host, port, addr);
 	};
 
 	// JSON mode: one entry per command with the request and the result
@@ -584,9 +602,61 @@ main(int argc, char *argv[]) {
 			} else if (cmd == "bwct_fw_update")  {
 				need(1);
 				req["file"] = String(argv[0]);
+				// whatever happens, the saved version may be outdated
+				forget_device(address);
 				mb.bwct_fw_update(address, argv[0]);
 				argc -= 1;
 				argv += 1;
+			} else if (cmd == "mbdfu_update" || cmd == "mbdfu_test")  {
+				need(1);
+				req["file"] = String(argv[0]);
+				forget_device(address);
+				int percent = -1;
+				auto progress = [&](size_t done, size_t total) {
+					int now = (uint64_t)done * 100 / total;
+					if (json_output || now == percent) {
+						return;
+					}
+					percent = now;
+					printf("\r%zu/%zu bytes, %i%%", done, total, percent);
+					if (done == total) {
+						printf(", checking and rebooting\n");
+					}
+					fflush(stdout);
+				};
+				Modbus::MbdfuStatus st;
+				try {
+					st = mb.mbdfu_update(address, argv[0], cmd == "mbdfu_update", progress);
+				} catch (...) {
+					// finish the progress line before the error message
+					if (percent >= 0 && percent < 100) {
+						printf("\n");
+						fflush(stdout);
+					}
+					throw;
+				}
+				result = json_mbdfu(st);
+				has_result = true;
+				if (!json_output) {
+					printf("%i@[%s]:%s firmware version=%s %s\n",
+					    address, host.c_str(), port.c_str(), st.version.c_str(),
+					    st.confirmed ? "confirmed" : "test run, not confirmed");
+				}
+				argc -= 1;
+				argv += 1;
+			} else if (cmd == "mbdfu_status" || cmd == "mbdfu_confirm")  {
+				if (cmd == "mbdfu_confirm") {
+					mb.mbdfu_confirm(address);
+				}
+				Modbus::MbdfuStatus st = mb.mbdfu_status(address);
+				result = json_mbdfu(st);
+				has_result = true;
+				if (!json_output) {
+					printf("%i@[%s]:%s firmware version=%s %s, state=%s, error=%s, slotsize=%u\n",
+					    address, host.c_str(), port.c_str(), st.version.c_str(),
+					    st.confirmed ? "confirmed" : "test run, not confirmed",
+					    st.state_text().c_str(), st.error_text().c_str(), st.slotsize);
+				}
 			} else if (cmd == "device_identify")  {
 				ModbusDevice& dev = device(address);
 				result = AArray<JSON>();
@@ -749,6 +819,11 @@ usage(void) {
 	printf(" bwct_set_address newaddress serial\n");
 	printf(" bwct_read_magcard\n");
 	printf(" bwct_fw_update firmwarefile\n");
+	printf(" mbdfu_update imagefile (devices with MCUboot, usually address 255: update with the\n");
+	printf("  signed image, reboot, check the version and confirm the new firmware)\n");
+	printf(" mbdfu_test imagefile (the same without confirming, the next reboot reverts)\n");
+	printf(" mbdfu_status\n");
+	printf(" mbdfu_confirm (confirm the running firmware)\n");
 	printf(" device_identify (vendor, product, version and device file)\n");
 	printf(" device_read (identifies the device and reads all values of its device file)\n");
 	printf(" device_write (writes the JSON object read from stdin, only once per call)\n");

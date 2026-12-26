@@ -102,6 +102,28 @@ read only once and saved per device in
     `'{"device_file": "/home/me/io88-test.json"}'`, or vendor, product and
     version for devices without identification
 
+## Firmware update
+
+Devices with MCUboot (the Zephyr based BWCT devices) are updated over holding
+registers, usually at address 255:
+
+```sh
+mb_tcpclient 192.168.1.10 502 255 mbdfu_status
+mb_tcpclient 192.168.1.10 502 255 mbdfu_update zephyr.signed.bin
+```
+
+  * `mbdfu_update`: transfers the signed image, reboots the device, checks the
+    version and confirms the new firmware
+  * `mbdfu_test`: the same without confirming, the next reboot reverts to the
+    old firmware (unless the device confirms itself after a while)
+  * `mbdfu_status`, `mbdfu_confirm`: running version, confirm it
+
+`bwct_fw_update` is the protocol of the BWCT bootloader.
+
+Both are BWCT specific protocols, Modbus itself has no standard for firmware
+updates. The registers used by `mbdfu` are described in the README of
+[libbwctmb](https://github.com/ticso24/libbwctmb).
+
 ## Source Code
 
 The source code is available under
