@@ -102,6 +102,19 @@ read only once and saved per device in
     `'{"device_file": "/home/me/io88-test.json"}'`, or vendor, product and
     version for devices without identification
 
+## Bus diagnostics
+
+`diag_counters` reads the counters of the Modbus function 0x08 (Diagnostics)
+and `diag_clear` resets them. The BWCT Ethernet gateways have them at address
+255 for the RS485 channel of the TCP port:
+
+```sh
+mb_tcpclient 192.168.1.10 502 255 diag_counters
+mb_tcpclient 192.168.1.10 502 255 diag_clear
+```
+
+The same counters, but with 32 bit, are part of `device_read`.
+
 ## Firmware update
 
 Devices with bootloader (newer BWCT devices) are updated over holding registers.

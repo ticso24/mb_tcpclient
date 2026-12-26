@@ -644,6 +644,44 @@ main(int argc, char *argv[]) {
 				}
 				argc -= 1;
 				argv += 1;
+			} else if (cmd == "diag_counters")  {
+				// the counters of function 0x08; devices may support only some
+				static const struct {
+					uint16_t sub;
+					const char* name;
+				} counters[] = {
+					{ 0x0b, "bus_messages" },
+					{ 0x0c, "bus_errors" },
+					{ 0x0d, "exceptions" },
+					{ 0x0e, "server_messages" },
+					{ 0x0f, "no_response" },
+					{ 0x10, "nak" },
+					{ 0x11, "busy" },
+					{ 0x12, "overruns" },
+				};
+				result = AArray<JSON>();
+				bool found = false;
+				for (const auto& c : counters) {
+					try {
+						uint16_t val = mb.diagnostics(address, c.sub);
+						result[c.name] = json_int(val);
+						found = true;
+						if (!json_output) {
+							printf("%i@[%s]:%s %s=%u\n", address, host.c_str(), port.c_str(), c.name, val);
+						}
+					} catch (Modbus::Error& e) {
+						// illegal function, address or value: not supported
+						if (e.get_errno() < 1 || e.get_errno() > 3) {
+							throw;
+						}
+					}
+				}
+				if (!found) {
+					throw Error("device has no diagnostic counters");
+				}
+				has_result = true;
+			} else if (cmd == "diag_clear")  {
+				mb.diagnostics(address, 0x0a);
 			} else if (cmd == "mbdfu_status" || cmd == "mbdfu_confirm")  {
 				if (cmd == "mbdfu_confirm") {
 					mb.mbdfu_confirm(address);
@@ -818,6 +856,8 @@ usage(void) {
 	printf("  string 129 bwct firmware serial\n");
 	printf(" bwct_set_address newaddress serial\n");
 	printf(" bwct_read_magcard\n");
+	printf(" diag_counters (counters of Modbus function 0x08)\n");
+	printf(" diag_clear (clear these counters)\n");
 	printf(" bwct_fw_update firmwarefile\n");
 	printf(" mbdfu_update imagefile (devices with newer bootloader): update with the\n");
 	printf("  signed image, reboot, check the version and confirm the new firmware)\n");
