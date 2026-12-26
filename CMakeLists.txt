@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.31)
 
 project("mb_tcpclient"
-	VERSION 0.15
+	VERSION 0.16
 	LANGUAGES CXX
 )
 
@@ -13,7 +13,7 @@ include(GNUInstallDirs)
 # minimum library versions, bwctmb::bwctmb brings bwct::bwct and all
 # its dependencies
 find_package(bwct 0.23 REQUIRED)
-find_package(bwctmb 0.26 REQUIRED)
+find_package(bwctmb 0.27 REQUIRED)
 
 add_executable(${PROJECT_NAME})
 

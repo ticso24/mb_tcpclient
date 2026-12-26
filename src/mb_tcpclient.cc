@@ -134,6 +134,48 @@ json_bool(bool val)
 	return ret;
 }
 
+// values of a write command (value1:value2...) converted by the mode
+static SArray<uint16_t>
+parse_registers(const String& input, Mode mode, Array<JSON>& jvals)
+{
+	SArray<uint16_t> vals;
+	for (const auto& in : input.split(":")) {
+		switch(mode) {
+			case M_UINT16:
+				{
+					uint16_t v = (uint16_t)in.getll();
+					vals.push_back(v);
+					jvals.push_back(json_int(v));
+				}
+				break;
+			case M_INT16:
+				{
+					int16_t v = (int16_t)in.getll();
+					vals.push_back((uint16_t)v);
+					jvals.push_back(json_int(v));
+				}
+				break;
+			case M_LFLOAT:
+			case M_HFLOAT:
+				{
+					float x = in.getd();
+					uint16_t v[2];
+					f_to_reg(x, &v[0], &v[1]);
+					if (mode == M_LFLOAT) {
+						vals.push_back(v[0]);
+						vals.push_back(v[1]);
+					} else {
+						vals.push_back(v[1]);
+						vals.push_back(v[0]);
+					}
+					jvals.push_back(json_float(x));
+				}
+				break;
+		}
+	}
+	return vals;
+}
+
 // bits as text (1:0:1) and JSON array of booleans
 static void
 bit_values(const SArray<bool>& vals, String& text, JSON& json)
@@ -528,47 +570,46 @@ main(int argc, char *argv[]) {
 				number = parse_num(argv[0], 0, 65535, "number");
 				req["number"] = json_int(number);
 				req["mode"] = mode_name(mode);
-				SArray<uint16_t> vals;
-				String input = argv[1];
 				Array<JSON> jvals;
-				for (const auto& in : input.split(":")) {
-					switch(mode) {
-						case M_UINT16:
-							{
-								uint16_t v = (uint16_t)in.getll();
-								vals.push_back(v);
-								jvals.push_back(json_int(v));
-							}
-							break;
-						case M_INT16:
-							{
-								int16_t v = (int16_t)in.getll();
-								vals.push_back((uint16_t)v);
-								jvals.push_back(json_int(v));
-							}
-							break;
-						case M_LFLOAT:
-						case M_HFLOAT:
-							{
-								float x = in.getd();
-								uint16_t v[2];
-								f_to_reg(x, &v[0], &v[1]);
-								if (mode == M_LFLOAT) {
-									vals.push_back(v[0]);
-									vals.push_back(v[1]);
-								} else {
-									vals.push_back(v[1]);
-									vals.push_back(v[0]);
-								}
-								jvals.push_back(json_float(x));
-							}
-							break;
-					}
-				}
+				auto vals = parse_registers(argv[1], mode, jvals);
 				req["values"] = std::move(jvals);
 				mb.write_registers(address, number, vals);
 				argc -= 2;
 				argv += 2;
+			} else if (cmd == "read_file_record")  {
+				need(3);
+				uint16_t file = parse_num(argv[0], 0, 65535, "file");
+				number = parse_num(argv[1], 0, 65535, "record");
+				count = parse_num(argv[2], 1, 65535, "count");
+				req["file"] = json_int(file);
+				req["number"] = json_int(number);
+				req["count"] = json_int(count);
+				req["mode"] = mode_name(mode);
+				if ((mode == M_LFLOAT || mode == M_HFLOAT) && (count % 2) != 0) {
+					throw Error("float mode needs an even register count");
+				}
+				auto vals = mb.read_file_record(address, file, number, count);
+				register_values(vals, mode, text, result);
+				has_result = true;
+				if (!json_output) {
+					printf("%i@[%s]:%s file %i record %i=%s\n",
+					    address, host.c_str(), port.c_str(), file, number, text.c_str());
+				}
+				argc -= 3;
+				argv += 3;
+			} else if (cmd == "write_file_record")  {
+				need(3);
+				uint16_t file = parse_num(argv[0], 0, 65535, "file");
+				number = parse_num(argv[1], 0, 65535, "record");
+				req["file"] = json_int(file);
+				req["number"] = json_int(number);
+				req["mode"] = mode_name(mode);
+				Array<JSON> jvals;
+				auto vals = parse_registers(argv[2], mode, jvals);
+				req["values"] = std::move(jvals);
+				mb.write_file_record(address, file, number, vals);
+				argc -= 3;
+				argv += 3;
 			} else if (cmd == "identification")  {
 				need(1);
 				int strnum = parse_num(argv[0], 0, 255, "string number");
@@ -847,6 +888,8 @@ usage(void) {
 	printf(" read_holding_registers registernumber count\n");
 	printf(" write_registers registernumber value1:value2[:value3[...]]\n");
 	printf(" write_register registernumber value\n");
+	printf(" read_file_record filenumber recordnumber count\n");
+	printf(" write_file_record filenumber recordnumber value1[:value2[...]]\n");
 	printf(" identification stringnumber (MEI type 0x0e, falls back to 0x0d of older BWCT devices)\n");
 	printf("  string 0 vendor\n");
 	printf("  string 1 product\n");

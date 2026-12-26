@@ -102,6 +102,22 @@ read only once and saved per device in
     `'{"device_file": "/home/me/io88-test.json"}'`, or vendor, product and
     version for devices without identification
 
+## File records
+
+`read_file_record` and `write_file_record` use the Modbus functions 0x14 and
+0x15, which some devices like energy meters or data loggers have for their
+recorded data:
+
+```sh
+mb_tcpclient 192.168.1.10 502 5 read_file_record 4 0 10
+mb_tcpclient 192.168.1.10 502 5 write_file_record 4 0 17:4711
+```
+
+The arguments are the file number, the number of the first record and the
+count or the values, which are converted by the mode as with registers. One
+command can read up to 121 and write up to 122 registers, for more data use
+several commands. Many devices only accept smaller requests, see their manual.
+
 ## Bus diagnostics
 
 `diag_counters` reads the counters of the Modbus function 0x08 (Diagnostics)
