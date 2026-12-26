@@ -819,7 +819,7 @@ usage(void) {
 	printf(" bwct_set_address newaddress serial\n");
 	printf(" bwct_read_magcard\n");
 	printf(" bwct_fw_update firmwarefile\n");
-	printf(" mbdfu_update imagefile (devices with MCUboot, usually address 255: update with the\n");
+	printf(" mbdfu_update imagefile (devices with newer bootloader): update with the\n");
 	printf("  signed image, reboot, check the version and confirm the new firmware)\n");
 	printf(" mbdfu_test imagefile (the same without confirming, the next reboot reverts)\n");
 	printf(" mbdfu_status\n");

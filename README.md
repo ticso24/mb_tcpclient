@@ -104,12 +104,11 @@ read only once and saved per device in
 
 ## Firmware update
 
-Devices with MCUboot (the Zephyr based BWCT devices) are updated over holding
-registers, usually at address 255:
+Devices with bootloader (newer BWCT devices) are updated over holding registers.
 
 ```sh
 mb_tcpclient 192.168.1.10 502 255 mbdfu_status
-mb_tcpclient 192.168.1.10 502 255 mbdfu_update zephyr.signed.bin
+mb_tcpclient 192.168.1.10 502 255 mbdfu_update firmware.signed.bin
 ```
 
   * `mbdfu_update`: transfers the signed image, reboots the device, checks the
