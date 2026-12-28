@@ -14,6 +14,18 @@ make
 make install
 ```
 
+## Numbers
+
+Addresses, register numbers, counts and values are decimal or hexadecimal with
+`0x`:
+
+```sh
+mb_tcpclient 192.168.1.10 502 1 read_input_registers 0x3200 3
+mb_tcpclient 192.168.1.10 502 1 write_register 0x10 0xff00
+```
+
+The output is always decimal.
+
 ## JSON output
 
 With `-j` the results are printed as one JSON array at the end, with one

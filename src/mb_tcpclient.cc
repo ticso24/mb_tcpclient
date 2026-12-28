@@ -84,13 +84,16 @@ f_to_reg(float data, uint16_t *d0, uint16_t *d1) {
 	*d1 = i >> 16;
 }
 
-// parse a number and check its range
+// parse a decimal or hexadecimal (0x...) number and check its range
 static long
 parse_num(const char* arg, long min, long max, const char* what)
 {
+	// no automatic base, a leading 0 would mean octal
+	const char* digits = (*arg == '-' || *arg == '+') ? arg + 1 : arg;
+	const int base = (digits[0] == '0' && (digits[1] == 'x' || digits[1] == 'X')) ? 16 : 10;
 	char* end;
 	errno = 0;
-	long ret = strtol(arg, &end, 10);
+	long ret = strtol(arg, &end, base);
 	if (errno != 0 || end == arg || *end != '\0' || ret < min || ret > max) {
 		throw Error(S + "invalid " + what + " '" + arg + "' (allowed " + (int64_t)min + ".." + (int64_t)max + ")");
 	}
@@ -143,14 +146,15 @@ parse_registers(const String& input, Mode mode, Array<JSON>& jvals)
 		switch(mode) {
 			case M_UINT16:
 				{
-					uint16_t v = (uint16_t)in.getll();
+					// signed values are accepted in both modes
+					uint16_t v = (uint16_t)parse_num(in.c_str(), -32768, 65535, "value");
 					vals.push_back(v);
 					jvals.push_back(json_int(v));
 				}
 				break;
 			case M_INT16:
 				{
-					int16_t v = (int16_t)in.getll();
+					int16_t v = (int16_t)parse_num(in.c_str(), -32768, 65535, "value");
 					vals.push_back((uint16_t)v);
 					jvals.push_back(json_int(v));
 				}
@@ -684,7 +688,7 @@ main(int argc, char *argv[]) {
 				String input = argv[1];
 				Array<JSON> jvals;
 				for (const auto& in : input.split(":")) {
-					bool v = in.getll() != 0;
+					bool v = parse_num(in.c_str(), -32768, 65535, "coil value") != 0;
 					vals.push_back(v);
 					jvals.push_back(json_bool(v));
 				}
@@ -1079,6 +1083,7 @@ usage(void) {
 	printf("  the bus, also of devices without identification, if they answer with an\n");
 	printf("  error; addresses 1-247 or the given range (up to 255)\n");
 	printf(" modes: uint16 (default), int16, lfloat, hfloat\n");
+	printf(" numbers are decimal or hexadecimal with 0x, e.g. 12800 or 0x3200\n");
 	printf(" read_input inputnumber\n");
 	printf(" read_inputs inputnumber count\n");
 	printf(" read_coil coilnumber\n");
