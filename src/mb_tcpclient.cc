@@ -256,6 +256,127 @@ json_mbdfu(const Modbus::MbdfuStatus& st)
 	return ret;
 }
 
+// the library defaults, a scan uses other values for a while
+static const int MB_RETRIES = 4;
+static const uint16_t MB_TIMEOUT = 2000;
+// A gateway reports a missing device after its own timeout, wait long enough
+// for that. If there is no answer at all, MB_TIMEOUT is used from then on.
+static const uint16_t SCAN_TIMEOUT = 5000;
+// highest device address on a serial line, 248-255 are reserved
+static const int SCAN_LAST = 247;
+
+// a device found by a scan
+struct ScanDevice {
+	// vendor, product and version, as far as the device has them
+	AArray<String, uint8_t> ident;
+	// without identification: the answer of the device, code is the Modbus
+	// exception code or 0 for an invalid answer
+	int code = 0;
+	String message;
+};
+
+enum class ScanAnswer {
+	none,		// no device
+	ok,
+	refused		// there is a device, but it doesn't support the request
+};
+
+// one request of a scan
+template <class F>
+static ScanAnswer
+scan_request(Modbus& mb, ScanDevice& dev, F request)
+{
+	for (int ntry = 0;; ntry++) {
+		const bool last = ntry >= 2;
+		try {
+			request();
+			return ScanAnswer::ok;
+		} catch (Modbus::Error& e) {
+			const int code = e.get_errno();
+			if (code == 0x0a || code == 0x0b) {
+				// from the gateway: path unavailable, device doesn't respond
+				return ScanAnswer::none;
+			}
+			const bool closed = e.msg.find("TCP read failure") != String::npos ||
+			    e.msg.find("TCP write failure") != String::npos;
+			if (code == 0 && !last) {
+				// closed connection or an invalid answer, once more
+				continue;
+			}
+			if (code == 0 && closed) {
+				// some gateways do this instead of an answer
+				return ScanAnswer::none;
+			}
+			if (e.msg.find("different sequence in response") != String::npos) {
+				// the gateway does this for every address
+				throw Error(e.msg + ", try option -i");
+			}
+			// the message without "MB address@[ip]:port: "
+			const String prefix = S + "MB " + e.address + "@[" + e.IP + "]:" + e.Port + ": ";
+			dev.code = code;
+			dev.message = (e.msg.find(prefix) == 0) ? e.msg.substr(prefix.length()) : e.msg;
+			return ScanAnswer::refused;
+		} catch (Error& e) {
+			if (e.msg == "read timeout") {
+				mb.set_timeout(MB_TIMEOUT);
+				return ScanAnswer::none;
+			}
+			const bool closed = e.msg == "socket disconnected" || e.msg == "poll error";
+			if (last && closed) {
+				return ScanAnswer::none;
+			}
+			if (last) {
+				// no connection, the other addresses would fail as well
+				throw;
+			}
+			if (!closed) {
+				// a gateway may need a moment before it accepts the next one
+				usleep(500000);
+			}
+		}
+	}
+}
+
+// false if there is no device
+static bool
+scan_address(Modbus& mb, uint8_t address, ScanDevice& dev)
+{
+	bool legacy = false;
+	ScanAnswer answer = scan_request(mb, dev, [&]() {
+		dev.ident[0] = mb.identification(address, 0);
+	});
+	if (answer == ScanAnswer::none) {
+		return false;
+	}
+	if (answer == ScanAnswer::refused) {
+		// keep the first answer, the other variants are only an attempt
+		ScanDevice tmp;
+		answer = scan_request(mb, tmp, [&]() {
+			dev.ident[0] = mb.identification_legacy(address, 0);
+		});
+		legacy = answer == ScanAnswer::ok;
+	}
+	if (answer != ScanAnswer::ok) {
+		// devices with basic conformity don't support single objects
+		ScanDevice tmp;
+		(void)scan_request(mb, tmp, [&]() {
+			dev.ident = mb.identification_stream(address, 1);
+		});
+		return true;
+	}
+	// there is a device, so be more patient
+	mb.set_retries(MB_RETRIES);
+	for (uint8_t num = 1; num <= 2; num++) {
+		try {
+			dev.ident[num] = legacy ? mb.identification_legacy(address, num) : mb.identification(address, num);
+		} catch (Error&) {
+			// the device doesn't have it
+		}
+	}
+	mb.set_retries(0);
+	return true;
+}
+
 // all of stdin, it can only be read once
 static String
 read_stdin()
@@ -406,7 +527,9 @@ main(int argc, char *argv[]) {
 		String text;
 
 		try {
-			if (argc < 2) {
+			// a scan has no slave address
+			const bool is_scan = strcmp(argv[0], "scan") == 0;
+			if (argc < 2 && !is_scan) {
 				req["arguments"] = String(argv[0]);
 				throw UsageError(S + "incomplete command '" + argv[0] + "'");
 			}
@@ -435,13 +558,21 @@ main(int argc, char *argv[]) {
 				}
 			}
 
-			req["address"] = String(argv[0]);
-			req["command"] = String(argv[1]);
-			address = parse_num(argv[0], 0, 255, "slave address");
-			req["address"] = json_int(address);
-			cmd = argv[1];
-			argc -= 2;
-			argv += 2;
+			if (is_scan) {
+				address = 0;
+				cmd = argv[0];
+				req["command"] = cmd;
+				argc -= 1;
+				argv += 1;
+			} else {
+				req["address"] = String(argv[0]);
+				req["command"] = String(argv[1]);
+				address = parse_num(argv[0], 0, 255, "slave address");
+				req["address"] = json_int(address);
+				cmd = argv[1];
+				argc -= 2;
+				argv += 2;
+			}
 
 			// the arguments of a command, before they are checked
 			auto need = [&](int n) {
@@ -450,7 +581,72 @@ main(int argc, char *argv[]) {
 				}
 			};
 
-			if (cmd == "read_inputs" || cmd == "read_coils")  {
+			if (is_scan) {
+				int first = 1;
+				int last = SCAN_LAST;
+				// an argument with '-' is the range, else it is the next command
+				if (argc > 0 && isdigit((unsigned char)argv[0][0]) && strchr(argv[0], '-') != NULL) {
+					req["range"] = String(argv[0]);
+					Array<String> range = String(argv[0]).split("-", 2);
+					first = parse_num(range[0].c_str(), 1, 255, "first address");
+					last = parse_num(range[1].c_str(), first, 255, "last address");
+					argc -= 1;
+					argv += 1;
+				}
+				req["range"] = S + first + "-" + last;
+				Array<JSON> found;
+				result = found;
+				// also after an error, with the devices found so far
+				has_result = true;
+				mb.set_retries(0);
+				mb.set_timeout(SCAN_TIMEOUT);
+				for (int addr = first; addr <= last; addr++) {
+					ScanDevice dev;
+					if (!scan_address(mb, addr, dev)) {
+						continue;
+					}
+					JSON entry;
+					entry = AArray<JSON>();
+					entry["address"] = json_int(addr);
+					static const char* const names[] = { "vendor", "product", "version" };
+					String line;
+					for (uint8_t num = 0; num <= 2; num++) {
+						const bool have = dev.ident.contains(num);
+						if (have) {
+							entry[names[num]] = dev.ident[num];
+						} else {
+							entry[names[num]].set_null();
+						}
+						line += S + " " + names[num] + "=" + (have ? dev.ident[num] : String("-"));
+					}
+					if (dev.ident.empty()) {
+						JSON error;
+						error = AArray<JSON>();
+						error["message"] = dev.message;
+						error["code"] = json_int(dev.code);
+						entry["error"] = error;
+						line = S + " no identification: " + dev.message;
+						if (dev.code != 0) {
+							line += S + " (exception " + dev.code + ")";
+						}
+					}
+					found.push_back(entry);
+					result = found;
+					if (!json_output) {
+						printf("%i@[%s]:%s%s\n", addr, host.c_str(), port.c_str(), line.c_str());
+						// a scan takes a while, show it now, also in a pipe
+						fflush(stdout);
+					}
+				}
+				mb.set_retries(MB_RETRIES);
+				mb.set_timeout(MB_TIMEOUT);
+				if (!json_output) {
+					printf("[%s]:%s scan %i-%i finished, devices found: %zu\n",
+					    host.c_str(), port.c_str(), first, last, found.size());
+				}
+			} else if (cmd == "scan")  {
+				throw Error("scan: use it without slave address: ip port scan [first-last]");
+			} else if (cmd == "read_inputs" || cmd == "read_coils")  {
 				need(2);
 				number = parse_num(argv[0], 0, 65535, "number");
 				count = parse_num(argv[1], 1, 65535, "count");
@@ -836,6 +1032,9 @@ main(int argc, char *argv[]) {
 			entry["request"] = req;
 			entry["status"] = "error";
 			entry["error"] = error;
+			if (has_result) {
+				entry["result"] = result;
+			}
 			json_cmds[json_n++] = entry;
 			// like the text mode the following commands are not executed
 			ret = 1;
@@ -863,6 +1062,7 @@ void
 usage(void) {
 
 	printf("usage: mb_tcpclient [-ijnr] [-c cachedir] [-D devconfig] [-f devicedir] ip port [-m mode] slaveaddress cmd [cmddata] \n");
+	printf("       mb_tcpclient [-ij] ip port scan [first-last]\n");
 	printf(" -i ignore the sequence number of answers\n");
 	printf(" -j output as JSON: an array with one entry per command, each with\n");
 	printf("    the request, \"status\" ok or error and the \"result\" (read commands)\n");
@@ -875,6 +1075,9 @@ usage(void) {
 	printf(" -D device config as JSON object for the device commands, e.g.\n");
 	printf("    '{\"device_file\": \"my.json\"}' or '{\"DS18B20\": [{\"register\": 5}]}'\n");
 	printf(" -f directory with device files, can be repeated, replaces the defaults\n");
+	printf(" scan (without slaveaddress): vendor, product and version of all devices on\n");
+	printf("  the bus, also of devices without identification, if they answer with an\n");
+	printf("  error; addresses 1-247 or the given range (up to 255)\n");
 	printf(" modes: uint16 (default), int16, lfloat, hfloat\n");
 	printf(" read_input inputnumber\n");
 	printf(" read_inputs inputnumber count\n");

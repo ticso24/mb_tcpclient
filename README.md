@@ -67,6 +67,41 @@ mb_tcpclient -j 192.168.1.10 502 1 read_holding_registers 0 2 1 write_coil 3 1
 As in the text output, processing stops at the first error, the exit code
 is 1 then.
 
+## Bus scan
+
+`scan` asks all device addresses for vendor, product and firmware version. It is
+used without a slave address:
+
+```sh
+mb_tcpclient 192.168.1.10 502 scan
+mb_tcpclient 192.168.1.10 502 scan 1-20
+```
+
+```
+3@[192.168.1.10]:502 vendor=Bernd Walter Computer Technology product=RS485-SHTC3 version=2.1
+7@[192.168.1.10]:502 no identification: illegal function (exception 1)
+[192.168.1.10]:502 scan 1-20 finished, devices found: 2
+```
+
+  * The default are the addresses 1 to 247, which Modbus allows for devices on a
+    serial line. 248 to 255 are reserved, they are only asked if the range
+    includes them, e.g. `scan 1-255`. Some gateways use 255 for themselves.
+  * A device is printed as soon as it is found, with `-j` all are part of the
+    JSON output at the end.
+  * Device files are not used, unknown devices are listed as well. Saved data
+    is neither used nor changed.
+  * Devices without identification are listed, if they answer with an error. The
+    exceptions 10 and 11 come from the gateway and mean that there is no
+    device. A device that doesn't answer unknown requests at all is not found.
+  * Each missing device costs the timeout of the gateway, or 2 seconds if the
+    gateway doesn't report missing devices.
+  * A device connected by Ethernet may answer to every address.
+
+With `-j` the `result` is an array with one object per device: `address`,
+`vendor`, `product` and `version`, `null` if the device doesn't have it. Without
+identification there is an `error` with `message` and `code` in addition. If the
+scan is aborted by an error, `result` has the devices found so far.
+
 ## Device commands
 
 With the device files of libbwctmb (see its `devices/README.md`) a device can
